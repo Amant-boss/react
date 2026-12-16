@@ -2,8 +2,10 @@
  * Atmos — a calm weather app.
  * One file. React Native core only. No images, no emoji, no chart libraries.
  *
- * Charcoal surface, one light-blue accent. Every reading on the main screen is
- * a transparent tap zone that opens a sheet of plain, labelled infographics.
+ * Charcoal surface, one light-blue accent, and a few quiet animations:
+ * the hero icon drifts, a soft glow breathes behind everything, meters grow
+ * in, and sections rise with a gentle stagger. All motion is native-driver,
+ * transform/opacity only, and fully disabled under Reduce Motion.
  *
  *   App.js  ->  export { default } from './Atmos';
  *
@@ -59,9 +61,9 @@ const CONFIG = {
 };
 
 const STORE_KEYS = {
-  prefs: 'atmos.prefs.v6',
-  saved: 'atmos.saved.v6',
-  recent: 'atmos.recent.v6',
+  prefs: 'atmos.prefs.v7',
+  saved: 'atmos.saved.v7',
+  recent: 'atmos.recent.v7',
 };
 
 const HAS_ABORT = typeof AbortController === 'function';
@@ -1003,6 +1005,26 @@ const useBottomSheet = (visible, motionOff) => {
   return { mounted, progress, translateY, measure };
 };
 
+/* A gentle looping drift: 0 → 1 → 0 forever. Off under Reduce Motion. */
+const useDrift = (enabled, duration) => {
+  const value = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!enabled) {
+      value.setValue(0);
+      return undefined;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(value, { toValue: 1, duration, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+        Animated.timing(value, { toValue: 0, duration, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [enabled, duration, value]);
+  return value;
+};
+
 /* ═══ 11 · Icons drawn from Views ══════════════════════════════════════ */
 
 const CloudParts = (props) => {
@@ -1155,6 +1177,20 @@ const WeatherIcon = memo((props) => {
   );
 });
 
+/* Hero icon with a slow vertical drift. */
+const FloatingIcon = memo((props) => {
+  const drift = useDrift(props.enabled, 3200);
+  const translateY = useMemo(
+    () => drift.interpolate({ inputRange: [0, 1], outputRange: [0, -4] }),
+    [drift]
+  );
+  return (
+    <Animated.View style={{ transform: [{ translateY }] }}>
+      <WeatherIcon kind={props.kind} night={props.night} size={props.size} color={props.color} bg={props.bg} />
+    </Animated.View>
+  );
+});
+
 /* ═══ 12 · Interface atoms ═════════════════════════════════════════════ */
 
 const Hairline = (props) => (
@@ -1176,14 +1212,17 @@ const LinkButton = (props) => (
   </Pressable>
 );
 
-/* Invisible until pressed. */
+/* Invisible until pressed; a quiet scale on touch. */
 const TapZone = (props) => (
   <Pressable
     onPress={props.onPress}
     accessibilityRole="button"
     accessibilityLabel={props.label}
     accessibilityHint="Opens a detailed breakdown"
-    style={(state) => [props.style, state.pressed && { backgroundColor: PALETTE.surface, borderRadius: 8 }]}
+    style={(state) => [
+      props.style,
+      state.pressed && { backgroundColor: PALETTE.surface, borderRadius: 8, transform: [{ scale: 0.985 }] },
+    ]}
   >
     {props.children}
   </Pressable>
@@ -1191,6 +1230,7 @@ const TapZone = (props) => (
 
 const Enter = memo((props) => {
   const progress = useRef(new Animated.Value(props.enabled ? 0 : 1)).current;
+  const startAt = props.delay || 0;
 
   useEffect(() => {
     if (!props.enabled) {
@@ -1200,16 +1240,17 @@ const Enter = memo((props) => {
     progress.setValue(0);
     const animation = Animated.timing(progress, {
       toValue: 1,
-      duration: 320,
+      duration: 420,
+      delay: startAt,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
     });
     animation.start();
     return () => animation.stop();
-  }, [props.enabled, progress]);
+  }, [props.enabled, progress, startAt]);
 
   const translateY = useMemo(
-    () => progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }),
+    () => progress.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }),
     [progress]
   );
 
@@ -1219,6 +1260,56 @@ const Enter = memo((props) => {
     </Animated.View>
   );
 });
+
+/* A meter that measures itself, then grows left → right. */
+const GrowBar = (props) => {
+  const [width, setWidth] = useState(0);
+  const progress = useRef(new Animated.Value(0)).current;
+  const target = clamp(Number(props.ratio) || 0, 0, 1);
+
+  useEffect(() => {
+    if (!width) return undefined;
+    progress.setValue(0);
+    const animation = Animated.timing(progress, {
+      toValue: 1,
+      duration: props.instant ? 0 : 900,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [width, target, progress, props.instant]);
+
+  const fillWidth = width * target;
+  const translateX = useMemo(
+    () => progress.interpolate({ inputRange: [0, 1], outputRange: [-fillWidth, 0] }),
+    [progress, fillWidth]
+  );
+
+  return (
+    <View
+      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+      style={{
+        height: props.height,
+        borderRadius: props.height / 2,
+        backgroundColor: PALETTE.track,
+        overflow: 'hidden',
+      }}
+    >
+      {width > 0 ? (
+        <Animated.View
+          style={{
+            width: fillWidth,
+            height: '100%',
+            borderRadius: props.height / 2,
+            backgroundColor: props.tone || PALETTE.blue,
+            transform: [{ translateX }],
+          }}
+        />
+      ) : null}
+    </View>
+  );
+};
 
 const Block = (props) => (
   <View style={{ marginTop: SPACE.xxl }}>
@@ -1252,7 +1343,7 @@ const Paragraph = (props) => (
   </Text>
 );
 
-/* Infographic 1 — a single labelled bar. */
+/* Infographic 1 — a single labelled bar (animated fill). */
 const ProgressBar = (props) => (
   <View style={{ marginTop: SPACE.md }}>
     <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 }}>
@@ -1261,16 +1352,7 @@ const ProgressBar = (props) => (
         {props.value}
       </Text>
     </View>
-    <View style={{ height: 6, borderRadius: 3, backgroundColor: PALETTE.track, overflow: 'hidden' }}>
-      <View
-        style={{
-          width: clamp(Number(props.ratio) || 0, 0, 1) * 100 + '%',
-          height: '100%',
-          backgroundColor: props.tone || PALETTE.blue,
-          borderRadius: 3,
-        }}
-      />
-    </View>
+    <GrowBar ratio={props.ratio} tone={props.tone} height={6} instant={props.instant} />
     {props.hint ? (
       <Text style={{ color: PALETTE.faint, fontSize: 11, marginTop: 6, lineHeight: 16 }}>{props.hint}</Text>
     ) : null}
@@ -2270,6 +2352,7 @@ const MetricSheet = (props) => {
                       value={model.meter.value}
                       hint={model.meter.hint}
                       tone={model.meter.tone}
+                      instant={props.motionOff}
                     />
                   </View>
                 ) : null}
@@ -2352,6 +2435,44 @@ const MetricSheet = (props) => {
 
 /* ═══ 15 · Main screen sections ════════════════════════════════════════ */
 
+/* Two slow, barely-there glows drifting behind everything. */
+const AmbientGlow = (props) => {
+  const first = useDrift(props.enabled, 24000);
+  const second = useDrift(props.enabled, 30000);
+  const firstX = useMemo(() => first.interpolate({ inputRange: [0, 1], outputRange: [-28, 28] }), [first]);
+  const secondX = useMemo(() => second.interpolate({ inputRange: [0, 1], outputRange: [24, -24] }), [second]);
+  return (
+    <View pointerEvents="none" style={[StyleSheet.absoluteFill, { overflow: 'hidden' }]}>
+      <Animated.View
+        style={{
+          position: 'absolute',
+          top: -150,
+          left: -90,
+          width: 380,
+          height: 380,
+          borderRadius: 190,
+          backgroundColor: PALETTE.blue,
+          opacity: 0.05,
+          transform: [{ translateX: firstX }],
+        }}
+      />
+      <Animated.View
+        style={{
+          position: 'absolute',
+          top: 140,
+          right: -130,
+          width: 320,
+          height: 320,
+          borderRadius: 160,
+          backgroundColor: PALETTE.blue,
+          opacity: 0.032,
+          transform: [{ translateX: secondX }],
+        }}
+      />
+    </View>
+  );
+};
+
 const UpdatedLine = memo((props) => {
   const [, forceTick] = useState(0);
   useEffect(() => {
@@ -2372,6 +2493,28 @@ const CurrentBlock = memo((props) => {
   const current = data.current;
   const today = data.days[0];
   const weather = (current.weather && current.weather[0]) || {};
+
+  const underline = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (props.motionOff) {
+      underline.setValue(1);
+      return undefined;
+    }
+    underline.setValue(0);
+    const animation = Animated.timing(underline, {
+      toValue: 1,
+      duration: 1000,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [underline, props.motionOff]);
+  const underlineScale = useMemo(
+    () => underline.interpolate({ inputRange: [0, 1], outputRange: [0, 1] }),
+    [underline]
+  );
+
   return (
     <View style={{ marginTop: SPACE.xl, flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between' }}>
       <TapZone
@@ -2391,7 +2534,17 @@ const CurrentBlock = memo((props) => {
         >
           {toTemp(current.main.temp, props.units) + '°'}
         </Text>
-        <Text style={{ color: PALETTE.text, fontSize: 17, fontWeight: '500', marginTop: SPACE.xs }}>
+        <Animated.View
+          style={{
+            width: 48,
+            height: 2,
+            borderRadius: 1,
+            backgroundColor: PALETTE.blue,
+            marginTop: SPACE.xs,
+            transform: [{ scaleX: underlineScale }],
+          }}
+        />
+        <Text style={{ color: PALETTE.text, fontSize: 17, fontWeight: '500', marginTop: SPACE.sm }}>
           {titleize(weather.description)}
         </Text>
         <Text style={{ color: PALETTE.muted, fontSize: 14, marginTop: 6 }}>
@@ -2403,12 +2556,13 @@ const CurrentBlock = memo((props) => {
 
       <View style={{ alignItems: 'center', paddingTop: SPACE.sm }}>
         <TapZone onPress={() => props.onOpen({ type: 'temperature' })} label="Temperature detail" style={{ padding: SPACE.xs }}>
-          <WeatherIcon
+          <FloatingIcon
             kind={weatherKind(weather.id)}
             night={isNightTime(current)}
             size={props.ui.iconSize}
             color={PALETTE.text}
             bg={PALETTE.bg}
+            enabled={!props.motionOff}
           />
         </TapZone>
         <LinkButton
@@ -2452,7 +2606,14 @@ const HourStrip = memo((props) => {
         >
           <Text style={{ color: PALETTE.blue, fontSize: 13, fontWeight: '500' }}>Now</Text>
           <View style={{ marginVertical: SPACE.md }}>
-            <WeatherIcon kind={weatherKind(currentWeather.id)} night={isNightTime(data.current)} size={24} color={PALETTE.text} bg={PALETTE.bg} />
+            <FloatingIcon
+              kind={weatherKind(currentWeather.id)}
+              night={isNightTime(data.current)}
+              size={24}
+              color={PALETTE.text}
+              bg={PALETTE.bg}
+              enabled={!props.motionOff}
+            />
           </View>
           <Text style={{ color: PALETTE.text, fontSize: 16, fontWeight: '500', fontVariant: ['tabular-nums'] }}>
             {formatTemp(data.current.main.temp, props.units)}
@@ -2625,9 +2786,12 @@ const SunBlock = memo((props) => {
         label={'Sun, sunrise ' + formatClock(sunrise, props.data.tzSeconds, props.use24h) + ', sunset ' + formatClock(sunset, props.data.tzSeconds, props.use24h)}
         style={{ paddingVertical: SPACE.sm }}
       >
-        <View style={{ height: 4, borderRadius: 2, backgroundColor: PALETTE.track, overflow: 'hidden' }}>
-          <View style={{ width: ratio * 100 + '%', height: '100%', backgroundColor: PALETTE.blue, opacity: daytime ? 1 : 0.35, borderRadius: 2 }} />
-        </View>
+        <GrowBar
+          ratio={ratio}
+          height={4}
+          tone={PALETTE.blue}
+          instant={props.motionOff}
+        />
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: SPACE.md }}>
           <Text style={{ color: PALETTE.muted, fontSize: 14 }}>
             {'Sunrise ' + formatClock(sunrise, props.data.tzSeconds, props.use24h)}
@@ -2655,16 +2819,12 @@ const AirBlock = memo((props) => {
             <Text style={{ color: PALETTE.faint, fontSize: 12 }}>{'PM2.5 ' + pm.toFixed(1) + ' µg/m³'}</Text>
           ) : null}
         </View>
-        <View style={{ height: 4, borderRadius: 2, backgroundColor: PALETTE.track, marginTop: SPACE.md, overflow: 'hidden' }}>
-          <View
-            style={{
-              width: (props.air.index / 5) * 100 + '%',
-              height: '100%',
-              backgroundColor: props.air.index >= 4 ? PALETTE.red : props.air.index === 3 ? PALETTE.amber : PALETTE.blue,
-              borderRadius: 2,
-            }}
-          />
-        </View>
+        <GrowBar
+          ratio={props.air.index / 5}
+          height={4}
+          tone={props.air.index >= 4 ? PALETTE.red : props.air.index === 3 ? PALETTE.amber : PALETTE.blue}
+          instant={props.motionOff}
+        />
         <Text style={{ color: PALETTE.muted, fontSize: 13, marginTop: SPACE.md }}>{band.note}</Text>
       </TapZone>
     </Block>
@@ -2689,6 +2849,51 @@ const FailureBlock = (props) => (
     <LinkButton label="Try again" onPress={props.onRetry} tone={PALETTE.blue} style={{ marginTop: SPACE.lg, alignSelf: 'flex-start' }} />
   </View>
 );
+
+/* Toast that slides up when a message appears. */
+const ToastNotice = memo((props) => {
+  const rise = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    rise.setValue(0);
+    const animation = Animated.timing(rise, {
+      toValue: 1,
+      duration: 280,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [rise, props.text]);
+  const translateY = useMemo(
+    () => rise.interpolate({ inputRange: [0, 1], outputRange: [16, 0] }),
+    [rise]
+  );
+  const opacity = useMemo(
+    () => rise.interpolate({ inputRange: [0, 1], outputRange: [0, 1] }),
+    [rise]
+  );
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={{
+        position: 'absolute',
+        left: props.gutter,
+        right: props.gutter,
+        bottom: SPACE.xl,
+        backgroundColor: PALETTE.surface,
+        borderWidth: HAIRLINE,
+        borderColor: PALETTE.hairline,
+        borderRadius: 10,
+        paddingVertical: SPACE.md,
+        paddingHorizontal: SPACE.lg,
+        opacity: opacity,
+        transform: [{ translateY }],
+      }}
+    >
+      <Text style={{ color: PALETTE.muted, fontSize: 13 }}>{props.text}</Text>
+    </Animated.View>
+  );
+});
 
 /* ═══ 16 · Preferences ═════════════════════════════════════════════════ */
 
@@ -2809,6 +3014,8 @@ const PreferencesSheet = (props) => {
 
 /* ═══ 17 · Screen ══════════════════════════════════════════════════════ */
 
+const STAGGER = [0, 60, 120, 180, 240, 300, 360, 420];
+
 const AtmosScreen = () => {
   const ui = useLayoutMetrics();
   const prefsState = usePreferences();
@@ -2903,6 +3110,8 @@ const AtmosScreen = () => {
   return (
     <View style={{ flex: 1, backgroundColor: PALETTE.bg }}>
       <StatusBar barStyle="light-content" backgroundColor={PALETTE.bg} translucent={false} />
+
+      <AmbientGlow enabled={!motionOff} />
 
       <ScrollView
         style={{ flex: 1 }}
@@ -3056,20 +3265,44 @@ const AtmosScreen = () => {
             <LoadingBlock ui={ui} />
           )
         ) : (
-          <Enter enabled={!motionOff} key={data.place.key}>
+          <React.Fragment>
             {prefs.showHint ? (
-              <Text style={{ color: PALETTE.faint, fontSize: 12, marginTop: SPACE.lg }}>
-                Tap any reading below for a closer look.
-              </Text>
+              <Enter enabled={!motionOff} delay={STAGGER[0]}>
+                <Text style={{ color: PALETTE.faint, fontSize: 12, marginTop: SPACE.lg }}>
+                  Tap any reading below for a closer look.
+                </Text>
+              </Enter>
             ) : null}
-            <CurrentBlock data={data} units={prefs.units} ui={ui} saved={isSaved} onSave={handleSave} onOpen={openMetric} />
-            <HazardBlock hazard={hazard} onOpen={openMetric} />
-            <HourStrip data={data} units={prefs.units} use24h={prefs.use24h} ui={ui} onOpen={openMetric} />
-            <ForecastBlock data={data} units={prefs.units} ui={ui} onOpen={openMetric} />
-            <ReadingBlock data={data} units={prefs.units} ui={ui} onOpen={openMetric} />
-            <SunBlock data={data} use24h={prefs.use24h} onOpen={openMetric} />
-            <AirBlock air={data.air} onOpen={openMetric} />
-          </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[0]}>
+              <CurrentBlock
+                data={data}
+                units={prefs.units}
+                ui={ui}
+                saved={isSaved}
+                onSave={handleSave}
+                onOpen={openMetric}
+                motionOff={motionOff}
+              />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[1]}>
+              <HazardBlock hazard={hazard} onOpen={openMetric} />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[2]}>
+              <HourStrip data={data} units={prefs.units} use24h={prefs.use24h} ui={ui} onOpen={openMetric} motionOff={motionOff} />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[3]}>
+              <ForecastBlock data={data} units={prefs.units} ui={ui} onOpen={openMetric} />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[4]}>
+              <ReadingBlock data={data} units={prefs.units} ui={ui} onOpen={openMetric} />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[5]}>
+              <SunBlock data={data} use24h={prefs.use24h} onOpen={openMetric} motionOff={motionOff} />
+            </Enter>
+            <Enter enabled={!motionOff} delay={STAGGER[6]}>
+              <AirBlock air={data.air} onOpen={openMetric} motionOff={motionOff} />
+            </Enter>
+          </React.Fragment>
         )}
 
         <Text style={{ color: PALETTE.faint, fontSize: 12, marginTop: SPACE.xxl }}>
@@ -3078,25 +3311,7 @@ const AtmosScreen = () => {
         </Text>
       </ScrollView>
 
-      {notice ? (
-        <View
-          pointerEvents="none"
-          style={{
-            position: 'absolute',
-            left: ui.gutter,
-            right: ui.gutter,
-            bottom: SPACE.xl,
-            backgroundColor: PALETTE.surface,
-            borderWidth: HAIRLINE,
-            borderColor: PALETTE.hairline,
-            borderRadius: 10,
-            paddingVertical: SPACE.md,
-            paddingHorizontal: SPACE.lg,
-          }}
-        >
-          <Text style={{ color: PALETTE.muted, fontSize: 13 }}>{notice}</Text>
-        </View>
-      ) : null}
+      {notice ? <ToastNotice key={notice} text={notice} gutter={ui.gutter} /> : null}
 
       <MetricSheet
         selection={selection}
