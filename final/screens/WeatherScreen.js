@@ -9,8 +9,7 @@
  *
  *   App.js  ->  export { default } from './Atmos';
  *
- * Before release: move CONFIG.apiKey into env/config, and swap the two marked
- * storage lines for @react-native-async-storage/async-storage.
+ * Before release: move CONFIG.apiKey into env/config.
  */
 
 import React, {
@@ -42,6 +41,8 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 /* ═══ 1 · Configuration ════════════════════════════════════════════════ */
 
@@ -159,14 +160,17 @@ const formatAgo = (ms) => {
 };
 
 const formatDuration = (seconds) => {
-  const total = Math.max(0, Math.round(Number(seconds) || 0));
-  return `${Math.floor(total / 3600)}h ${pad2(Math.round((total % 3600) / 60))}m`;
+  const minutes = Math.max(0, Math.round((Number(seconds) || 0) / 60));
+  return `${Math.floor(minutes / 60)}h ${pad2(minutes % 60)}m`;
 };
 
 /* Everything is fetched in metric; unit changes never touch the network. */
 const toTemp = (celsius, units) => Math.round(units === 'imperial' ? celsius * 1.8 + 32 : celsius);
 const formatTemp = (celsius, units) => `${toTemp(celsius, units)}°`;
-const formatDelta = (celsius, units) => `${celsius > 0 ? '+' : ''}${toTemp(celsius, units)}°`;
+const formatDelta = (celsius, units) => {
+  const value = Math.round(units === 'imperial' ? celsius * 1.8 : celsius);
+  return `${value > 0 ? '+' : ''}${value}°`;
+};
 const tempLabel = (units) => (units === 'imperial' ? '°F' : '°C');
 
 const toWind = (ms, units) => Math.round(units === 'imperial' ? ms * 2.23694 : ms * 3.6);
@@ -392,17 +396,10 @@ const moonPhase = (ms) => {
 
 /* ═══ 7 · Storage ══════════════════════════════════════════════════════ */
 
-const memoryStore = new Map();
-
 const Storage = {
   async read(key, fallback) {
     try {
-      if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : fallback;
-      }
-      // const raw = await AsyncStorage.getItem(key);
-      const raw = memoryStore.get(key);
+      const raw = await AsyncStorage.getItem(key);
       return raw ? JSON.parse(raw) : fallback;
     } catch (error) {
       return fallback;
@@ -410,13 +407,7 @@ const Storage = {
   },
   async write(key, value) {
     try {
-      const raw = JSON.stringify(value);
-      if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
-        localStorage.setItem(key, raw);
-        return;
-      }
-      // await AsyncStorage.setItem(key, raw);
-      memoryStore.set(key, raw);
+      await AsyncStorage.setItem(key, JSON.stringify(value));
     } catch (error) {
       /* persistence is best effort */
     }
@@ -513,7 +504,6 @@ const fetchWithRetry = async (url, signal) => {
 };
 
 const responseCache = new Map();
-const pendingRequests = new Map();
 
 const apiGet = async (path, params, options) => {
   const opts = options || {};
@@ -522,26 +512,17 @@ const apiGet = async (path, params, options) => {
   const age = hit ? Date.now() - hit.at : Infinity;
 
   if (hit && age < CONFIG.cacheMs && !opts.force) return { data: hit.data, at: hit.at, stale: false };
-  if (pendingRequests.has(key) && !opts.force) return pendingRequests.get(key);
-
-  const task = (async () => {
-    try {
-      const data = await fetchWithRetry(key, opts.signal);
-      const at = Date.now();
-      responseCache.set(key, { data, at });
-      return { data, at, stale: false };
-    } catch (error) {
-      if (hit && age < CONFIG.staleMs && error.code !== 'abort') {
-        return { data: hit.data, at: hit.at, stale: true };
-      }
-      throw error;
-    } finally {
-      pendingRequests.delete(key);
+  try {
+    const data = await fetchWithRetry(key, opts.signal);
+    const at = Date.now();
+    responseCache.set(key, { data, at });
+    return { data, at, stale: false };
+  } catch (error) {
+    if (hit && age < CONFIG.staleMs && error.code !== 'abort') {
+      return { data: hit.data, at: hit.at, stale: true };
     }
-  })();
-
-  pendingRequests.set(key, task);
-  return task;
+    throw error;
+  }
 };
 
 /* ═══ 9 · Weather data ═════════════════════════════════════════════════ */
@@ -781,19 +762,18 @@ const useCityLibrary = () => {
     };
   }, []);
 
-  const toggleSaved = useCallback((place) => {
-    let added = false;
-    setSaved((previous) => {
-      const exists = previous.some((item) => item.key === place.key);
-      added = !exists;
+  const toggleSaved = useCallback(
+    (place) => {
+      const exists = saved.some((item) => item.key === place.key);
       const next = exists
-        ? previous.filter((item) => item.key !== place.key)
-        : [place].concat(previous).slice(0, CONFIG.maxSaved);
+        ? saved.filter((item) => item.key !== place.key)
+        : [place].concat(saved).slice(0, CONFIG.maxSaved);
+      setSaved(next);
       Storage.write(STORE_KEYS.saved, next);
-      return next;
-    });
-    return added;
-  }, []);
+      return !exists;
+    },
+    [saved]
+  );
 
   const forgetSaved = useCallback((key) => {
     setSaved((previous) => {
@@ -833,6 +813,7 @@ const useWeatherData = () => {
   const requestSeq = useRef(0);
   const activeController = useRef(null);
   const activeTarget = useRef({ query: CONFIG.startCity });
+  const hasData = useRef(false);
 
   const run = useCallback(
     async (target, mode) => {
@@ -853,13 +834,14 @@ const useWeatherData = () => {
           force: mode === 'refresh',
         });
         if (!mounted.current || id !== requestSeq.current) return;
+        hasData.current = true;
         setData(next);
         setStatus('ready');
       } catch (failure) {
         if (!mounted.current || id !== requestSeq.current) return;
         if (failure && failure.code === 'abort') return;
         setError((failure && failure.message) || 'Something went wrong.');
-        setStatus((previous) => (previous === 'loading' ? 'error' : 'ready'));
+        setStatus(hasData.current ? 'ready' : 'error');
       }
     },
     [mounted]
@@ -893,10 +875,10 @@ const useAutocomplete = (text, active) => {
     const controller = createController();
     geocode(term, controller ? controller.signal : undefined)
       .then((found) => {
-        if (mounted.current) setItems(found);
+        if (mounted.current && !(controller && controller.signal.aborted)) setItems(found);
       })
       .catch(() => {
-        if (mounted.current) setItems([]);
+        if (mounted.current && !(controller && controller.signal.aborted)) setItems([]);
       });
     return () => {
       if (controller) controller.abort();
@@ -940,6 +922,7 @@ const useReduceMotion = (motionEnabled) => {
 
 const useLayoutMetrics = () => {
   const { width, height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   return useMemo(() => {
     const compact = width < 360;
     const wide = width >= 600;
@@ -954,7 +937,8 @@ const useLayoutMetrics = () => {
       hourWidth: compact ? 60 : 70,
       iconSize: compact ? 50 : 58,
       sheetMaxHeight: Math.round(height * 0.88),
-      topInset: Platform.OS === 'ios' ? (height >= 812 ? 48 : 24) : 0,
+      topInset: insets.top,
+      bottomInset: insets.bottom,
       dayNameWidth: compact ? 66 : 92,
       dayIconWidth: compact ? 24 : 28,
       dayPopWidth: compact ? 30 : 36,
@@ -962,7 +946,7 @@ const useLayoutMetrics = () => {
       barLabelWidth: compact ? 54 : 64,
       barValueWidth: compact ? 70 : 84,
     };
-  }, [width, height]);
+  }, [width, height, insets.top, insets.bottom]);
 };
 
 /* Mount → measure → slide in → slide out → unmount. */
@@ -2201,9 +2185,11 @@ const buildMetricDetail = (selection, context) => {
 /* ═══ 14 · Metric sheet ════════════════════════════════════════════════ */
 
 const MetricSheet = (props) => {
-  const selection = props.selection;
+  const [shown, setShown] = useState(props.selection);
+  if (props.selection && props.selection !== shown) setShown(props.selection);
+  const selection = props.selection || shown;
   const data = props.data;
-  const visible = Boolean(selection && data);
+  const visible = Boolean(props.selection && data);
   const sheet = useBottomSheet(visible, props.motionOff);
 
   const scrollRef = useRef(null);
@@ -2211,9 +2197,10 @@ const MetricSheet = (props) => {
   const [headerHeight, setHeaderHeight] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [contentHeight, setContentHeight] = useState(0);
-  const [timestamp] = useState(() => Date.now());
   const signature = selection ? selection.type + ':' + (selection.index !== undefined ? selection.index : selection.key || '') : '';
   const lastSignature = useRef(signature);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const timestamp = useMemo(() => Date.now(), [signature, data]);
 
   useEffect(() => {
     if (signature !== lastSignature.current) {
@@ -2299,7 +2286,7 @@ const MetricSheet = (props) => {
               bounces={false}
               nestedScrollEnabled
               style={{ maxHeight: scrollCeiling }}
-              contentContainerStyle={{ paddingHorizontal: props.ui.gutter, paddingBottom: SPACE.xl }}
+              contentContainerStyle={{ paddingHorizontal: props.ui.gutter, paddingBottom: SPACE.xl + props.ui.bottomInset }}
             >
               <Enter enabled={!props.motionOff} key={signature}>
                 {model.nav ? (
@@ -2879,7 +2866,7 @@ const ToastNotice = memo((props) => {
         position: 'absolute',
         left: props.gutter,
         right: props.gutter,
-        bottom: SPACE.xl,
+        bottom: SPACE.xl + props.bottomInset,
         backgroundColor: PALETTE.surface,
         borderWidth: HAIRLINE,
         borderColor: PALETTE.hairline,
@@ -2947,7 +2934,7 @@ const PreferencesSheet = (props) => {
             borderTopRightRadius: 18,
             paddingHorizontal: props.ui.gutter,
             paddingTop: SPACE.lg,
-            paddingBottom: SPACE.xxl,
+            paddingBottom: SPACE.xxl + props.ui.bottomInset,
             maxHeight: props.ui.sheetMaxHeight,
             transform: [{ translateY: sheet.translateY }],
           }}
@@ -3046,10 +3033,10 @@ const AtmosScreen = () => {
   }, [data, library.rememberPlace]);
 
   useEffect(() => {
-    if (!weather.error) return;
+    if (!weather.error || !weather.data) return;
     setNotice(weather.error);
     weather.dismissError();
-  }, [weather.error, weather.dismissError]);
+  }, [weather.error, weather.data, weather.dismissError]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -3109,7 +3096,7 @@ const AtmosScreen = () => {
 
   return (
     <View style={{ flex: 1, backgroundColor: PALETTE.bg }}>
-      <StatusBar barStyle="light-content" backgroundColor={PALETTE.bg} translucent={false} />
+      <StatusBar barStyle="light-content" />
 
       <AmbientGlow enabled={!motionOff} />
 
@@ -3118,7 +3105,7 @@ const AtmosScreen = () => {
         contentContainerStyle={{
           paddingHorizontal: ui.gutter,
           paddingTop: ui.topInset + SPACE.lg,
-          paddingBottom: SPACE.xxl * 2,
+          paddingBottom: SPACE.xxl * 2 + ui.bottomInset,
           width: '100%',
           maxWidth: CONFIG.maxContentWidth,
           alignSelf: 'center',
@@ -3163,7 +3150,10 @@ const AtmosScreen = () => {
             value={query}
             onChangeText={setQuery}
             onSubmitEditing={runSearch}
-            onFocus={() => setSearchFocused(true)}
+            onFocus={() => {
+              if (blurTimer.current) clearTimeout(blurTimer.current);
+              setSearchFocused(true);
+            }}
             onBlur={handleBlur}
             placeholder="Search for a city"
             placeholderTextColor={PALETTE.faint}
@@ -3187,10 +3177,7 @@ const AtmosScreen = () => {
           {searchFocused && suggestions.length ? (
             <View
               style={{
-                position: 'absolute',
-                top: 48,
-                left: 0,
-                right: 0,
+                marginTop: SPACE.xs,
                 backgroundColor: PALETTE.surface,
                 borderRadius: 10,
                 borderWidth: HAIRLINE,
@@ -3311,7 +3298,7 @@ const AtmosScreen = () => {
         </Text>
       </ScrollView>
 
-      {notice ? <ToastNotice key={notice} text={notice} gutter={ui.gutter} /> : null}
+      {notice ? <ToastNotice key={notice} text={notice} gutter={ui.gutter} bottomInset={ui.bottomInset} /> : null}
 
       <MetricSheet
         selection={selection}
@@ -3365,7 +3352,7 @@ class AtmosBoundary extends Component {
       (this.state.failure && this.state.failure.message) || 'An unexpected error occurred.';
     return (
       <View style={{ flex: 1, backgroundColor: PALETTE.bg, justifyContent: 'center', padding: SPACE.xl }}>
-        <StatusBar barStyle="light-content" backgroundColor={PALETTE.bg} translucent={false} />
+        <StatusBar barStyle="light-content" />
         <Text style={{ color: PALETTE.text, fontSize: 20, fontWeight: '600' }}>Atmos stopped</Text>
         <Text style={{ color: PALETTE.muted, fontSize: 14, lineHeight: 21, marginTop: SPACE.md }}>{message}</Text>
         <Hairline style={{ marginTop: SPACE.xl }} />
@@ -3376,9 +3363,7 @@ class AtmosBoundary extends Component {
 }
 
 const Atmos = () => (
-  <AtmosBoundary>
-    <AtmosScreen />
-  </AtmosBoundary>
+  <AtmosBoundary />
 );
 
 export default Atmos;

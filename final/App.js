@@ -1,13 +1,11 @@
 import React from 'react';
-import { View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import WeatherScreen from './screens/WeatherScreen';
 
-const App = () => {
+export default function App() {
   return (
-    <View style={{ flex: 1 }}>
+    <SafeAreaProvider>
       <WeatherScreen />
-    </View>
+    </SafeAreaProvider>
   );
-};
-
-export default App;
+}
